@@ -1433,11 +1433,13 @@ def create_checkout_session(
             success_url=f"{APP_BASE_URL}/Test/billing-success.html?session_id={{CHECKOUT_SESSION_ID}}",
             cancel_url=f"{APP_BASE_URL}/Test/billing-cancel.html",
             metadata={
+                "servizio" : "ethimind",
                 "user_id": user["user_id"],
                 "plan": plan,
             },
             subscription_data={
                 "metadata": {
+                    "servizio" : "ethimind",
                     "user_id": user["user_id"],
                     "stripe_customer_id": stripe_customer_id,
                 }
@@ -1490,6 +1492,16 @@ async def stripe_webhook(request: Request):
         
         print("WEBHOOK STRIPE EVENT:", event_type, flush=True)
 
+        # ✨ FILTRO SERVIZIO: gestisce solo eventi di EthiMind
+        if event_type == "checkout.session.completed":
+            if stripe_field(obj, "mode") != "subscription":
+                return {"received": True}
+                
+            obj_metadata = stripe_field(obj, "metadata", {}) or {}    
+            if stripe_field(obj_metadata, "servizio") != "ethimind":
+                print("⏭️ Webhook ignorato (servizio estraneo)", flush=True)
+                return {"received": True}
+                
         if event_type == "checkout.session.completed":
             if stripe_field(obj, "mode") != "subscription":
                 return {"received": True}
