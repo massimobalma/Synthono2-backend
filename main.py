@@ -46,6 +46,8 @@ APP_BASE_URL = os.getenv("APP_BASE_URL", "https://www.synthono.com")
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY")
 STRIPE_START_PRICE_ID = os.getenv("STRIPE_START_PRICE_ID")
 STRIPE_PRO_PRICE_ID = os.getenv("STRIPE_PRO_PRICE_ID")
+STRIPE_PLUS_MONTHLY_PRICE_ID = os.getenv("STRIPE_PLUS_MONTHLY_PRICE_ID")
+STRIPE_PLUS_YEARLY_PRICE_ID = os.getenv("STRIPE_PLUS_YEARLY_PRICE_ID")
 FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "https://synthono.com/Test")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
 
@@ -102,6 +104,9 @@ class CreateConversationRequest (BaseModel):
     title: str = "Nuova conversazione"
 
 class CreateCheckoutSessionRequest (BaseModel):
+    plan: str
+
+class ChangePlanRequest(BaseModel):
     plan: str
 
 def build_frontend_url(path: str) -> str:
@@ -325,12 +330,46 @@ def get_verified_user(user: dict = Depends(get_current_user)) -> dict:
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Errore interno: {str(e)}")
 
-def get_plan_config_from_price_id(price_id: str) -> tuple[str, int]:
-    if price_id == STRIPE_START_PRICE_ID:
-        return "start", 40
-    if price_id == STRIPE_PRO_PRICE_ID:
-        return "pro", 60
-    return "free", 20
+PLAN_CONFIG = {
+    "free": {
+        "label": "Free",
+        "price_id": None,
+        "credits": 20,
+    },
+    "start": {
+        "label": "Start",
+        "price_id": STRIPE_START_PRICE_ID,
+        "credits": 40,
+    },
+    "pro": {
+        "label": "Pro",
+        "price_id": STRIPE_PRO_PRICE_ID,
+        "credits": 150,
+    },
+    "plus_monthly": {
+        "label": "Ethimind Plus mensile",
+        "price_id": STRIPE_PLUS_MONTHLY_PRICE_ID,
+        "credits": 120,
+    },
+    "plus_yearly": {
+        "label": "Ethimind Plus annuale",
+        "price_id": STRIPE_PLUS_YEARLY_PRICE_ID,
+        "credits": 1440,
+    },
+}
+
+def get_plan_config(plan_name: str) -> Optional[dict]:
+    return PLAN_CONFIG.get((plan_name or "").strip().lower())
+
+def get_plan_config_from_price_id(price_id: str) -> tuple[Optional[str], int]:
+    for plan_name, config in PLAN_CONFIG.items():
+        if config["price_id"] and price_id == config["price_id"]:
+            return plan_name, int(config["credits"])
+    return None, 0
+
+def get_plan_label(plan_name: str) -> str:
+    config = get_plan_config(plan_name)
+    return config["label"] if config else (plan_name or "piano")
 
 def ts_to_datetime(ts):
     if not ts:
@@ -626,28 +665,37 @@ def get_or_create_stripe_customer_for_user(
 
         return stripe_customer_id
 
-def send_payment_failed_email(to_email: str, plan_name: str, error_message: str = "") -> None:
+def send_payment_failed_email(
+    to_email: str,
+    plan_name: str,
+    error_message: str = "",
+    attempt_count: Optional[int] = None,
+) -> None:
     if not SMTP_HOST or not SMTP_USER or not SMTP_PASSWORD:
         print("SMTP non configurato, skip email pagamento fallito")
         return
 
-    subject = "Problema con il pagamento del tuo upgrade a Pro"
+    plan_label = get_plan_label(plan_name)
+    subject = f"Problema con il pagamento del piano {plan_label}"
+    reason = error_message or "Carta rifiutata, fondi insufficienti o metodo di pagamento non valido"
+    if attempt_count and not error_message:
+        reason = f"Tentativo di pagamento non riuscito (tentativo n. {attempt_count})"
 
     text_body = f"""
 Buongiorno,
 
-il pagamento dell'upgrade al piano PRO non è andato a buon fine.
+il pagamento relativo al piano {plan_label} non è andato a buon fine.
 
-Motivo: {error_message or "Carta rifiutata o fondi insufficienti"}
+Motivo: {reason}
 
 Questo può succedere per diversi motivi:
 - fondi insufficienti sulla carta
 - dati della carta non più validi
 - blocco temporaneo da parte della banca
 
-Per completare l'upgrade:
+Per completare il pagamento:
 1. Verifica che la carta abbia fondi sufficienti
-2. Riprova l'upgrade dalla pagina Piani
+2. Riprova dalla pagina Piani
 3. Oppure usa una carta diversa
 
 Se il problema persiste, rispondi a questa email.
@@ -657,12 +705,12 @@ Il team SynthONO
 
     html_body = f"""
 <p>Buongiorno,</p>
-<p>il pagamento dell'upgrade al piano <strong>PRO</strong> non è andato a buon fine.</p>
-<p><strong>Motivo:</strong> {error_message or "Carta rifiutata o fondi insufficienti"}</p>
-<p>Per completare l'upgrade:</p>
+<p>il pagamento relativo al piano <strong>{plan_label}</strong> non è andato a buon fine.</p>
+<p><strong>Motivo:</strong> {reason}</p>
+<p>Per completare il pagamento:</p>
 <ol>
   <li>Verifica che la carta abbia fondi sufficienti</li>
-  <li>Riprova l'upgrade dalla pagina <a href="{APP_BASE_URL}/Test/pricing.html">Piani</a></li>
+  <li>Riprova dalla pagina <a href="{APP_BASE_URL}/Test/pricing.html">Piani</a></li>
   <li>Oppure usa una carta diversa</li>
 </ol>
 <p>Se il problema persiste, rispondi a questa email.</p>
@@ -1388,17 +1436,29 @@ def create_checkout_session(
 
     plan = (payload.plan or "").strip().lower()
 
-    price_map = {
-        "start": STRIPE_START_PRICE_ID,
-        "pro": STRIPE_PRO_PRICE_ID,
-    }
+    plan_config = get_plan_config(plan)
+    price_id = plan_config["price_id"] if plan_config else None
 
-    price_id = price_map.get(plan)
-
-    if not price_id:
+    if plan == "free" or not price_id:
         raise HTTPException(status_code=400, detail="Piano non valido")
 
     try:
+        with engine.connect() as conn:
+            current = conn.execute(
+                text("""
+                    SELECT plan_name, subscription_status, cancel_at_period_end
+                    FROM subscriptions
+                    WHERE user_id = :user_id
+                """),
+                {"user_id": user["user_id"]},
+            ).mappings().first()
+
+        if current and (current["plan_name"] or "free").lower() != "free":
+            raise HTTPException(
+                status_code=409,
+                detail="Hai già un abbonamento. Usa il cambio piano invece di creare un secondo abbonamento."
+            )
+
         stripe_customer_id = get_or_create_stripe_customer_for_user(user_id=user["user_id"],email=user["email"],)
 
         session = stripe.checkout.Session.create(
@@ -1517,6 +1577,10 @@ async def stripe_webhook(request: Request):
                 price_id = subscription["items"]["data"][0]["price"]["id"]
                 plan_name, _ = get_plan_config_from_price_id(price_id)
 
+                if not plan_name:
+                    print(f"Prezzo Stripe non riconosciuto: {price_id}", flush=True)
+                    return {"received": True}
+
                 with engine.begin() as conn:
                     conn.execute(
                         text("""
@@ -1549,21 +1613,50 @@ async def stripe_webhook(request: Request):
             customer_id = stripe_field(subscription, "customer")
             subscription_id = stripe_field(subscription, "id")
             price_id = subscription["items"]["data"][0]["price"]["id"]
-            plan_name, _ = get_plan_config_from_price_id(price_id)
+            plan_name, plan_credits = get_plan_config_from_price_id(price_id)
             period_start, period_end = get_subscription_period(subscription)
+
+            if not plan_name:
+                print(f"Aggiornamento ignorato: prezzo Stripe non riconosciuto {price_id}", flush=True)
+                return {"received": True}
+
+            with engine.connect() as conn:
+                prev = conn.execute(
+                    text("""
+                        SELECT plan_name, subscription_status, usage_limit, usage_count,
+                               stripe_subscription_id
+                        FROM subscriptions
+                        WHERE stripe_customer_id = :customer_id
+                           OR stripe_subscription_id = :subscription_id
+                    """),
+                    {"customer_id": customer_id, "subscription_id": subscription_id},
+                ).mappings().first()
 
             # ✅ FIX: usa il piano "sicuro" se il pagamento è fallito
             effective_plan = plan_name
             effective_status = status
             if status in ("incomplete", "past_due", "unpaid"):
-                with engine.connect() as conn:
-                    prev = conn.execute(
-                        text("SELECT plan_name FROM subscriptions WHERE stripe_subscription_id = :sid"),
-                        {"sid": subscription_id}
-                    ).mappings().first()
-                if prev and prev["plan_name"] in ("start", "free"):
+                if prev and prev["plan_name"] in PLAN_CONFIG:
                     effective_plan = prev["plan_name"]
                     effective_status = "active"  # mantieni lo stato operativo del piano valido
+
+            current_limit = (prev["usage_limit"] if prev else 0) or 0
+            current_count = (prev["usage_count"] if prev else 0) or 0
+            new_usage_limit = current_limit
+            new_usage_count = current_count
+
+            is_existing_subscription = bool(prev and prev["stripe_subscription_id"])
+            plan_changed = bool(
+                prev
+                and is_existing_subscription
+                and prev["plan_name"] != effective_plan
+                and status in ("active", "trialing")
+            )
+
+            if plan_changed:
+                remaining_credits = max(current_limit - current_count, 0)
+                new_usage_limit = max(remaining_credits, plan_credits)
+                new_usage_count = 0
 
             with engine.begin() as conn:
                 conn.execute(
@@ -1576,6 +1669,8 @@ async def stripe_webhook(request: Request):
                             stripe_subscription_id = :stripe_subscription_id,
                             current_period_start = :current_period_start,
                             current_period_end = :current_period_end,
+                            usage_limit = :usage_limit,
+                            usage_count = :usage_count,
                             updated_at = NOW()
                         WHERE stripe_customer_id = :stripe_customer_id
                            OR stripe_subscription_id = :stripe_subscription_id
@@ -1588,6 +1683,8 @@ async def stripe_webhook(request: Request):
                         "stripe_subscription_id": subscription_id,
                         "current_period_start": ts_to_datetime(period_start),
                         "current_period_end": ts_to_datetime(period_end),
+                        "usage_limit": new_usage_limit,
+                        "usage_count": new_usage_count,
                     },
                 )
 
@@ -1619,11 +1716,23 @@ async def stripe_webhook(request: Request):
             customer_id = stripe_field(obj, "customer")
             subscription_id = get_invoice_subscription_id(obj)
             invoice_user_id = get_invoice_user_id(obj)
+            billing_reason = stripe_field(obj, "billing_reason", "")
+
+            # Il cambio piano aggiorna i crediti con la regola max(residuo, nuova quota).
+            # La relativa fattura di conguaglio non deve aggiungere un secondo pacchetto.
+            if billing_reason == "subscription_update":
+                print("CREDIT UPDATE SKIPPED: subscription_update", flush=True)
+                return {"received": True}
         
             if customer_id and subscription_id:
                 subscription = stripe.Subscription.retrieve(subscription_id)
                 price_id = subscription["items"]["data"][0]["price"]["id"]
                 plan_name, purchased_credits = get_plan_config_from_price_id(price_id)
+
+                if not plan_name:
+                    print(f"Fattura ignorata: prezzo Stripe non riconosciuto {price_id}", flush=True)
+                    return {"received": True}
+
                 subscription_metadata = stripe_field(subscription, "metadata", {}) or {}
                 user_id = stripe_field(subscription_metadata, "user_id") or invoice_user_id
         
@@ -1752,21 +1861,30 @@ def create_portal_session(user: dict = Depends(get_verified_user)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Errore creazione portale Stripe: {str(e)}")
 
-@app.post("/billing/upgrade-to-pro")
-def upgrade_to_pro(user: dict = Depends(get_verified_user)):
+@app.post("/billing/change-plan")
+def change_subscription_plan(
+    payload: ChangePlanRequest,
+    user: dict = Depends(get_verified_user),
+):
     if not STRIPE_SECRET_KEY:
         raise HTTPException(status_code=500, detail="STRIPE_SECRET_KEY non configurata")
 
-    if not STRIPE_PRO_PRICE_ID:
-        raise HTTPException(status_code=500, detail="STRIPE_PRO_PRICE_ID non configurata")
+    target_plan = (payload.plan or "").strip().lower()
+    target_config = get_plan_config(target_plan)
+    target_price_id = target_config["price_id"] if target_config else None
+
+    if target_plan == "free" or not target_price_id:
+        raise HTTPException(status_code=400, detail="Piano di destinazione non valido o non configurato")
 
     try:
         with engine.connect() as conn:
-            result = conn.execute(
+            row = conn.execute(
                 text("""
                     SELECT
                         plan_name,
                         subscription_status,
+                        usage_limit,
+                        usage_count,
                         stripe_customer_id,
                         stripe_subscription_id,
                         cancel_at_period_end
@@ -1774,118 +1892,126 @@ def upgrade_to_pro(user: dict = Depends(get_verified_user)):
                     WHERE user_id = :user_id
                 """),
                 {"user_id": user["user_id"]},
-            )
-            row = result.mappings().first()
+            ).mappings().first()
 
         if not row:
             raise HTTPException(status_code=404, detail="Abbonamento non trovato")
 
-        plan_name = (row["plan_name"] or "free").lower()
-        stripe_subscription_id = row["stripe_subscription_id"]
-        stripe_customer_id = row["stripe_customer_id"]
-        cancel_at_period_end = bool(row["cancel_at_period_end"]) if row["cancel_at_period_end"] is not None else False
-        
-        get_or_create_stripe_customer_for_user(
-            user_id=user["user_id"],
-            email=user["email"],
-            preferred_stripe_customer_id=stripe_customer_id
-        )
-
-        if plan_name == "pro":
-            return {"ok": True, "message": "Sei già sul piano Pro"}
-
-        if plan_name != "start":
-            raise HTTPException(
-                status_code=400,
-                detail="L'upgrade a Pro è disponibile solo per utenti con piano Start"
-            )
-
-        if not stripe_subscription_id:
-            raise HTTPException(
-                status_code=400,
-                detail="Subscription Stripe non trovata"
-            )
-
-        if cancel_at_period_end:
+        current_plan = (row["plan_name"] or "free").lower()
+        if current_plan == "free":
+            raise HTTPException(status_code=400, detail="Dal piano Free devi avviare un nuovo checkout")
+        if current_plan == target_plan:
+            return {"ok": True, "message": "Il piano selezionato è già attivo"}
+        if bool(row["cancel_at_period_end"]):
             raise HTTPException(
                 status_code=409,
-                detail="L'abbonamento è impostato per la cancellazione a fine periodo. Riattivalo prima dell'upgrade."
+                detail="Riattiva prima l'abbonamento impostato per la cancellazione a fine periodo"
             )
+
+        stripe_subscription_id = row["stripe_subscription_id"]
+        if not stripe_subscription_id:
+            raise HTTPException(status_code=400, detail="Subscription Stripe non trovata")
 
         subscription = stripe.Subscription.retrieve(stripe_subscription_id)
-        items = subscription["items"]["data"]
-
+        items = stripe_field(stripe_field(subscription, "items", {}), "data", []) or []
         if not items:
-            raise HTTPException(
-                status_code=400,
-                detail="Nessun subscription item trovato su Stripe"
-            )
+            raise HTTPException(status_code=400, detail="Nessun elemento di abbonamento trovato su Stripe")
 
         current_item = items[0]
         subscription_item_id = stripe_field(current_item, "id")
         current_quantity = stripe_field(current_item, "quantity", 1) or 1
-
         if not subscription_item_id:
-            raise HTTPException(
-                status_code=400,
-                detail="Subscription item Stripe non valido"
-            )
+            raise HTTPException(status_code=400, detail="Elemento di abbonamento Stripe non valido")
 
-        # ✅ CAMBIATO: error_if_incomplete rifiuta subito se il pagamento fallisce
         updated_subscription = stripe.Subscription.modify(
             stripe_subscription_id,
-            items=[
-                {
-                    "id": subscription_item_id,
-                    "price": STRIPE_PRO_PRICE_ID,
-                    "quantity": current_quantity,
-                }
-            ],
+            items=[{
+                "id": subscription_item_id,
+                "price": target_price_id,
+                "quantity": current_quantity,
+            }],
             proration_behavior="always_invoice",
-            payment_behavior="error_if_incomplete",  # ← CAMBIATO DA "allow_incomplete"
+            payment_behavior="error_if_incomplete",
             metadata={
+                "servizio": "ethimind",
                 "user_id": user["user_id"],
-                "requested_by": "app_upgrade_to_pro"
-            }
+                "requested_plan": target_plan,
+                "requested_by": "app_change_plan",
+            },
         )
+
+        period_start, period_end = get_subscription_period(updated_subscription)
+        target_credits = int(target_config["credits"])
+
+        with engine.begin() as conn:
+            locked_row = conn.execute(
+                text("""
+                    SELECT usage_limit, usage_count
+                    FROM subscriptions
+                    WHERE user_id = :user_id
+                    FOR UPDATE
+                """),
+                {"user_id": user["user_id"]},
+            ).mappings().first()
+
+            current_limit = (locked_row["usage_limit"] if locked_row else 0) or 0
+            current_count = (locked_row["usage_count"] if locked_row else 0) or 0
+            remaining_credits = max(current_limit - current_count, 0)
+            new_available_credits = max(remaining_credits, target_credits)
+
+            conn.execute(
+                text("""
+                    UPDATE subscriptions
+                    SET plan_name = :plan_name,
+                        subscription_status = :subscription_status,
+                        cancel_at_period_end = :cancel_at_period_end,
+                        usage_limit = :usage_limit,
+                        usage_count = 0,
+                        current_period_start = :current_period_start,
+                        current_period_end = :current_period_end,
+                        updated_at = NOW()
+                    WHERE user_id = :user_id
+                """),
+                {
+                    "plan_name": target_plan,
+                    "subscription_status": stripe_field(updated_subscription, "status", "active"),
+                    "cancel_at_period_end": is_subscription_canceling_at_period_end(updated_subscription),
+                    "usage_limit": new_available_credits,
+                    "current_period_start": ts_to_datetime(period_start),
+                    "current_period_end": ts_to_datetime(period_end),
+                    "user_id": user["user_id"],
+                },
+            )
 
         return {
             "ok": True,
-            "message": "Upgrade a Pro richiesto",
-            "stripe_subscription_id": updated_subscription["id"],
-            "stripe_status": updated_subscription["status"],
+            "message": f"Passaggio a {target_config['label']} completato",
+            "plan": target_plan,
+            "analyses_available": new_available_credits,
+            "stripe_subscription_id": stripe_subscription_id,
         }
 
     except HTTPException:
         raise
     except stripe.error.StripeError as e:
-        # ✅ AGGIUNTO: invia email di notifica quando il pagamento fallisce
         error_message = str(e)
-        print(f"ERRORE STRIPE UPGRADE: {error_message}", flush=True)
-        
-        # Invia email all'utente
         try:
-            with engine.connect() as conn:
-                email_result = conn.execute(
-                    text("SELECT email FROM users WHERE id = :user_id"),
-                    {"user_id": user["user_id"]}
-                )
-                email_row = email_result.mappings().first()
-                
-                if email_row and email_row["email"]:
-                    send_payment_failed_email(
-                        to_email=email_row["email"],
-                        plan_name="pro",
-                        error_message=error_message
-                    )
-        except Exception as email_err:
-            print(f"ERRORE INVIO EMAIL: {repr(email_err)}", flush=True)
-        
+            send_payment_failed_email(
+                to_email=user["email"],
+                plan_name=target_plan,
+                error_message=error_message,
+            )
+        except Exception as email_error:
+            print("ERRORE INVIO EMAIL CAMBIO PIANO:", repr(email_error), flush=True)
         raise HTTPException(status_code=400, detail=f"Errore Stripe: {error_message}")
     except Exception as e:
-        print("ERRORE UPGRADE TO PRO:", repr(e))
+        print("ERRORE CAMBIO PIANO:", repr(e), flush=True)
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Errore interno: {str(e)}")
+
+@app.post("/billing/upgrade-to-pro")
+def upgrade_to_pro(user: dict = Depends(get_verified_user)):
+    return change_subscription_plan(ChangePlanRequest(plan="pro"), user)
 
 @app.post("/chat")
 async def chat(
