@@ -330,6 +330,7 @@ def get_verified_user(user: dict = Depends(get_current_user)) -> dict:
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Errore interno: {str(e)}")
 
+# Quote di richieste AI per periodo. Anche la pagina dei piani legge questi valori.
 PLAN_CONFIG = {
     "free": {
         "label": "Free",
@@ -339,22 +340,22 @@ PLAN_CONFIG = {
     "start": {
         "label": "Start",
         "price_id": STRIPE_START_PRICE_ID,
-        "credits": 40,
+        "credits": 50,
     },
     "pro": {
         "label": "Pro",
         "price_id": STRIPE_PRO_PRICE_ID,
-        "credits": 150,
+        "credits": 160,
     },
     "plus_monthly": {
         "label": "Ethimind Plus mensile",
         "price_id": STRIPE_PLUS_MONTHLY_PRICE_ID,
-        "credits": 120,
+        "credits": 100,
     },
     "plus_yearly": {
         "label": "Ethimind Plus annuale",
         "price_id": STRIPE_PLUS_YEARLY_PRICE_ID,
-        "credits": 1440,
+        "credits": 1200,
     },
 }
 
@@ -469,6 +470,12 @@ def get_invoice_subscription_id(invoice_obj):
     if subscription_id:
         return subscription_id
 
+    parent = stripe_field(invoice_obj, "parent")
+    details = stripe_field(parent, "subscription_details")
+    subscription_id = stripe_field(details, "subscription")
+    if subscription_id:
+        return subscription_id
+
     lines = stripe_field(invoice_obj, "lines", {}) or {}
     data = stripe_field(lines, "data", []) or []
 
@@ -508,14 +515,17 @@ def is_subscription_canceling_at_period_end(subscription) -> bool:
 
     return bool(cancel_at_period_end or (status == "active" and cancel_at))
     
-def get_effective_subscription_status(subscription) -> str:
-    status = stripe_field(subscription, "status", "unknown")
-    cancel_at_period_end = stripe_field(subscription, "cancel_at_period_end", False)
+def as_utc(value):
+    """Le colonne timestamp prive di fuso contengono date UTC."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
 
-    if cancel_at_period_end:
-        return "cancel_at_period_end"
 
-    return status
+def quota_expired(row) -> bool:
+    end = as_utc(row["current_period_end"])
+    return bool(row["plan_name"] != "free" and end and end <= datetime.now(timezone.utc))
+
 
 def get_subscription_period(subscription):
     period_start = stripe_field(subscription, "current_period_start")
@@ -530,96 +540,99 @@ def get_subscription_period(subscription):
         period_end = period_end or stripe_field(first_item, "current_period_end")
 
     cancel_at = stripe_field(subscription, "cancel_at")
-    if cancel_at:
+    if cancel_at and (not period_end or cancel_at < period_end):
         period_end = cancel_at
 
     return period_start, period_end
 
-def add_purchased_credits_to_remaining(
-    customer_id: str,
-    subscription_id: str,
-    plan_name: str,
-    purchased_credits: int,
-    subscription,
-    user_id: Optional[str] = None,
+def sync_subscription_quota(
+    subscription, *, user_id=None, activation=False, renewal=False,
 ):
-    period_start, period_end = get_subscription_period(subscription)
+    """Applica una quota una sola volta per attivazione, rinnovo pagato o cambio effettivo."""
+    sid = stripe_field(subscription, "id")
+    customer = stripe_field(subscription, "customer")
+    status = stripe_field(subscription, "status", "unknown")
+    metadata = stripe_field(subscription, "metadata", {}) or {}
+    if stripe_field(metadata, "servizio") not in (None, "ethimind"):
+        return False
 
+    items = stripe_field(stripe_field(subscription, "items"), "data", []) or []
+    if not sid or not customer or not items:
+        return False
+    price_id = stripe_field(stripe_field(items[0], "price"), "id")
+    plan, quota = get_plan_config_from_price_id(price_id)
+    if not plan:
+        return False
+
+    start, end = get_subscription_period(subscription)
+    start, end = ts_to_datetime(start), ts_to_datetime(end)
+    active = status in ("active", "trialing")
+    if active and (not start or not end or end <= start):
+        raise ValueError("Periodo Stripe assente o non valido")
+
+    # Il checkout salva già il cliente Stripe prima di inviare l'utente al pagamento.
+    owner = user_id or stripe_field(metadata, "user_id")
     with engine.begin() as conn:
-        print("CREDIT UPDATE INPUT:", user_id, customer_id, subscription_id, plan_name, purchased_credits)
-    
-        if user_id:
-            row = conn.execute(
-                text("""
-                    SELECT user_id, usage_limit, usage_count
-                    FROM subscriptions
-                    WHERE user_id = :user_id
-                       OR stripe_customer_id = :stripe_customer_id
-                       OR stripe_subscription_id = :stripe_subscription_id
-                    FOR UPDATE
-                """),
-                {
-                    "user_id": user_id,
-                    "stripe_customer_id": customer_id,
-                    "stripe_subscription_id": subscription_id,
-                },
-            ).mappings().first()
-        else:
-            row = conn.execute(
-                text("""
-                    SELECT user_id, usage_limit, usage_count
-                    FROM subscriptions
-                    WHERE stripe_customer_id = :stripe_customer_id
-                       OR stripe_subscription_id = :stripe_subscription_id
-                    FOR UPDATE
-                """),
-                {
-                    "stripe_customer_id": customer_id,
-                    "stripe_subscription_id": subscription_id,
-                },
-            ).mappings().first()
-    
-        print("CREDIT UPDATE ROW:", row)
-    
-        if not row:
-            return
-    
-        current_limit = row["usage_limit"] or 0
-        current_count = row["usage_count"] or 0
-        remaining = max(current_limit - current_count, 0)
-        new_usage_limit = remaining + purchased_credits
-    
-        print("CREDIT UPDATE CALC:", current_limit, current_count, remaining, new_usage_limit)
-
-        conn.execute(
+        row = conn.execute(
             text("""
-                UPDATE subscriptions
-                SET plan_name = :plan_name,
-                    subscription_status = :subscription_status,
-                    cancel_at_period_end = :cancel_at_period_end,
-                    usage_limit = :usage_limit,
-                    usage_count = 0,
-                    stripe_customer_id = :stripe_customer_id,
-                    stripe_subscription_id = :stripe_subscription_id,
-                    current_period_start = :current_period_start,
-                    current_period_end = :current_period_end,
-                    updated_at = NOW()
-                WHERE user_id = :user_id
+                SELECT user_id, plan_name, stripe_subscription_id, current_period_start
+                FROM subscriptions
+                WHERE stripe_customer_id = :customer
+                FOR UPDATE
             """),
-            {
-                "plan_name": plan_name,
-                "subscription_status": stripe_field(subscription, "status", "unknown"),
-                "cancel_at_period_end": is_subscription_canceling_at_period_end(subscription),
-                "usage_limit": new_usage_limit,
-                "stripe_customer_id": customer_id,
-                "stripe_subscription_id": subscription_id,
-                "current_period_start": ts_to_datetime(period_start),
-                "current_period_end": ts_to_datetime(period_end),
-                "user_id": row["user_id"],
-            },
-        )
+            {"customer": customer},
+        ).mappings().one_or_none()
+        if not row or (owner and str(row["user_id"]) != str(owner)):
+            return False
 
-        print("CREDIT UPDATE OK:", row["user_id"], plan_name, current_limit, current_count, remaining, purchased_credits, new_usage_limit)
+        first = (row["plan_name"] or "free").lower() == "free"
+        if first:
+            if not activation or not active:
+                return False
+        elif row["stripe_subscription_id"] != sid:
+            return False
+
+        previous_start = as_utc(row["current_period_start"])
+        if not first and start and previous_start and start < previous_start:
+            return False
+        changed = row["plan_name"] != plan
+        new_period = previous_start is None or (start is not None and start > previous_start)
+        reset = active and (first or changed or (renewal and new_period))
+        params = {
+            "user_id": row["user_id"], "sid": sid, "plan": plan, "status": status,
+            "cancel": is_subscription_canceling_at_period_end(subscription),
+            "start": start, "end": end, "quota": quota,
+        }
+
+        if reset:
+            conn.execute(
+                text("""
+                    UPDATE subscriptions
+                    SET plan_name = :plan, stripe_subscription_id = :sid,
+                        subscription_status = :status, cancel_at_period_end = :cancel,
+                        current_period_start = :start, current_period_end = :end,
+                        usage_limit = :quota, usage_count = 0, updated_at = NOW()
+                    WHERE user_id = :user_id
+                """),
+                params,
+            )
+        else:
+            # Una notifica di stato può precedere invoice.paid. Manteniamo il periodo
+            # già pagato fino alla conferma, senza riscrivere il contatore di utilizzo.
+            params["same_period"] = active and not changed and start == previous_start
+            conn.execute(
+                text("""
+                    UPDATE subscriptions
+                    SET subscription_status = :status, cancel_at_period_end = :cancel,
+                        current_period_end = CASE WHEN :same_period THEN :end
+                                                  ELSE current_period_end END,
+                        updated_at = NOW()
+                    WHERE user_id = :user_id
+                """),
+                params,
+            )
+        return active and (reset or not changed)
+
 
 def get_or_create_stripe_customer_for_user(
     user_id: str,
@@ -896,7 +909,7 @@ def signup(payload: SignupRequest, response: Response, request: Request):
                         :user_id,
                         'free',
                         'inactive',
-                        20,
+                        :free_quota,
                         0,
                         NOW(),
                         NOW()
@@ -904,6 +917,7 @@ def signup(payload: SignupRequest, response: Response, request: Request):
                 """),
                 {
                     "user_id": user["id"],
+                    "free_quota": PLAN_CONFIG["free"]["credits"],
                 },
             )
 
@@ -1277,10 +1291,14 @@ def auth_profile(user: dict = Depends(get_verified_user)):
                 "current_period_start": str(row["current_period_start"]) if row["current_period_start"] else None,
                 "current_period_end": str(row["current_period_end"]) if row["current_period_end"] else None
             },
+            # L'offerta per la prossima attivazione è distinta dalla quota già assegnata.
+            "plan_quotas": {
+                name: int(config["credits"]) for name, config in PLAN_CONFIG.items()
+            },
             "usage": {
                 "analyses_used": row["usage_count"] if row["usage_count"] is not None else 0,
                 "analyses_available": row["usage_limit"] if row["usage_limit"] is not None else 0,
-                "analyses_remaining": max(
+                "analyses_remaining": 0 if quota_expired(row) else max(
                     (row["usage_limit"] if row["usage_limit"] is not None else 0) -
                     (row["usage_count"] if row["usage_count"] is not None else 0),
                     0
@@ -1552,197 +1570,75 @@ async def stripe_webhook(request: Request):
         
         print("WEBHOOK STRIPE EVENT:", event_type, flush=True)
 
-        # ✨ FILTRO SERVIZIO: gestisce solo eventi di EthiMind
         if event_type == "checkout.session.completed":
-            if stripe_field(obj, "mode") != "subscription":
+            metadata = stripe_field(obj, "metadata", {}) or {}
+            if (stripe_field(obj, "mode") != "subscription"
+                    or stripe_field(metadata, "servizio") != "ethimind"
+                    or stripe_field(obj, "payment_status") not in ("paid", "no_payment_required")):
                 return {"received": True}
-                
-            obj_metadata = stripe_field(obj, "metadata", {}) or {}    
-            if stripe_field(obj_metadata, "servizio") != "ethimind":
-                print("⏭️ Webhook ignorato (servizio estraneo)", flush=True)
-                return {"received": True}
-                
-        if event_type == "checkout.session.completed":
-            if stripe_field(obj, "mode") != "subscription":
-                return {"received": True}
-            
-            metadata = stripe_field(obj, "metadata", {})
+
+            sid = stripe_field(obj, "subscription")
             user_id = stripe_field(metadata, "user_id")
-            customer_id = stripe_field(obj, "customer")
-            subscription_id = stripe_field(obj, "subscription")
-
-            if user_id and customer_id and subscription_id:
-                subscription = stripe.Subscription.retrieve(subscription_id)
-                period_start, period_end = get_subscription_period(subscription)
-                price_id = subscription["items"]["data"][0]["price"]["id"]
-                plan_name, _ = get_plan_config_from_price_id(price_id)
-
-                if not plan_name:
-                    print(f"Prezzo Stripe non riconosciuto: {price_id}", flush=True)
-                    return {"received": True}
-
-                with engine.begin() as conn:
-                    conn.execute(
-                        text("""
-                            UPDATE subscriptions
-                            SET plan_name = :plan_name,
-                                subscription_status = :subscription_status,
-                                cancel_at_period_end = :cancel_at_period_end,
-                                stripe_customer_id = :stripe_customer_id,
-                                stripe_subscription_id = :stripe_subscription_id,
-                                current_period_start = :current_period_start,
-                                current_period_end = :current_period_end,
-                                updated_at = NOW()
-                            WHERE user_id = :user_id
-                        """),
-                        {
-                            "plan_name": plan_name,
-                            "subscription_status": stripe_field(subscription, "status", "unknown"),
-                            "cancel_at_period_end": is_subscription_canceling_at_period_end(subscription),
-                            "stripe_customer_id": customer_id,
-                            "stripe_subscription_id": subscription_id,
-                            "current_period_start": ts_to_datetime(period_start),
-                            "current_period_end": ts_to_datetime(period_end),
-                            "user_id": user_id,
-                        },
-                    )
+            if user_id and sid:
+                subscription = stripe.Subscription.retrieve(sid)
+                if stripe_field(subscription, "customer") == stripe_field(obj, "customer"):
+                    sync_subscription_quota(subscription, user_id=user_id, activation=True)
 
         elif event_type == "customer.subscription.updated":
-            subscription = obj
-            status = stripe_field(subscription, "status", "unknown")
-            customer_id = stripe_field(subscription, "customer")
-            subscription_id = stripe_field(subscription, "id")
-            price_id = subscription["items"]["data"][0]["price"]["id"]
-            plan_name, plan_credits = get_plan_config_from_price_id(price_id)
-            period_start, period_end = get_subscription_period(subscription)
-
-            if not plan_name:
-                print(f"Aggiornamento ignorato: prezzo Stripe non riconosciuto {price_id}", flush=True)
-                return {"received": True}
-
-            with engine.connect() as conn:
-                prev = conn.execute(
-                    text("""
-                        SELECT plan_name, subscription_status, usage_limit, usage_count,
-                               stripe_subscription_id
-                        FROM subscriptions
-                        WHERE stripe_customer_id = :customer_id
-                           OR stripe_subscription_id = :subscription_id
-                    """),
-                    {"customer_id": customer_id, "subscription_id": subscription_id},
-                ).mappings().first()
-
-            # ✅ FIX: usa il piano "sicuro" se il pagamento è fallito
-            effective_plan = plan_name
-            effective_status = status
-            if status in ("incomplete", "past_due", "unpaid"):
-                if prev and prev["plan_name"] in PLAN_CONFIG:
-                    effective_plan = prev["plan_name"]
-                    effective_status = "active"  # mantieni lo stato operativo del piano valido
-
-            current_limit = (prev["usage_limit"] if prev else 0) or 0
-            current_count = (prev["usage_count"] if prev else 0) or 0
-            new_usage_limit = current_limit
-            new_usage_count = current_count
-
-            is_existing_subscription = bool(prev and prev["stripe_subscription_id"])
-            plan_changed = bool(
-                prev
-                and is_existing_subscription
-                and prev["plan_name"] != effective_plan
-                and status in ("active", "trialing")
-            )
-
-            if plan_changed:
-                remaining_credits = max(current_limit - current_count, 0)
-                new_usage_limit = max(remaining_credits, plan_credits)
-                new_usage_count = 0
-
-            with engine.begin() as conn:
-                conn.execute(
-                    text("""
-                        UPDATE subscriptions
-                        SET plan_name = :plan_name,
-                            subscription_status = :subscription_status,
-                            cancel_at_period_end = :cancel_at_period_end,
-                            stripe_customer_id = :stripe_customer_id,
-                            stripe_subscription_id = :stripe_subscription_id,
-                            current_period_start = :current_period_start,
-                            current_period_end = :current_period_end,
-                            usage_limit = :usage_limit,
-                            usage_count = :usage_count,
-                            updated_at = NOW()
-                        WHERE stripe_customer_id = :stripe_customer_id
-                           OR stripe_subscription_id = :stripe_subscription_id
-                    """),
-                    {
-                        "plan_name": effective_plan,  # ← CORRETTO
-                        "subscription_status": effective_status,  # ← CORRETTO
-                        "cancel_at_period_end": is_subscription_canceling_at_period_end(subscription),
-                        "stripe_customer_id": customer_id,
-                        "stripe_subscription_id": subscription_id,
-                        "current_period_start": ts_to_datetime(period_start),
-                        "current_period_end": ts_to_datetime(period_end),
-                        "usage_limit": new_usage_limit,
-                        "usage_count": new_usage_count,
-                    },
-                )
+            # Rileggi lo stato attuale per non riapplicare un vecchio cambio piano.
+            sid = stripe_field(obj, "id")
+            metadata = stripe_field(obj, "metadata", {}) or {}
+            if sid and stripe_field(metadata, "servizio") in (None, "ethimind"):
+                subscription = stripe.Subscription.retrieve(sid)
+                sync_subscription_quota(subscription)
 
         elif event_type == "customer.subscription.deleted":
-            subscription = obj
-            customer_id = stripe_field(subscription, "customer")
-            subscription_id = stripe_field(subscription, "id")
-
+            # Un evento tardivo o duplicato non deve ricaricare il piano Free.
             with engine.begin() as conn:
                 conn.execute(
                     text("""
                         UPDATE subscriptions
-                        SET plan_name = 'free',
-                            subscription_status = 'canceled',
-                            cancel_at_period_end = FALSE,
-                            usage_limit = 20,
-                            usage_count = 0,
-                            current_period_start = NULL,
-                            current_period_end = NULL,
+                        SET plan_name = 'free', subscription_status = 'canceled',
+                            stripe_subscription_id = NULL, cancel_at_period_end = FALSE,
+                            usage_limit = :free_quota, usage_count = 0,
+                            current_period_start = NULL, current_period_end = NULL,
                             updated_at = NOW()
-                        WHERE stripe_customer_id = :stripe_customer_id
-                           OR stripe_subscription_id = :stripe_subscription_id
+                        WHERE stripe_subscription_id = :sid
+                          AND stripe_customer_id = :customer
                     """),
-                    {"stripe_customer_id": customer_id, "stripe_subscription_id": subscription_id},
+                    {"sid": stripe_field(obj, "id"), "customer": stripe_field(obj, "customer"),
+                     "free_quota": PLAN_CONFIG["free"]["credits"]},
                 )
 
         elif event_type == "invoice.paid":
-            print("ENTERED invoice.paid", flush=True)
-            customer_id = stripe_field(obj, "customer")
-            subscription_id = get_invoice_subscription_id(obj)
-            invoice_user_id = get_invoice_user_id(obj)
-            billing_reason = stripe_field(obj, "billing_reason", "")
-
-            # Il cambio piano aggiorna i crediti con la regola max(residuo, nuova quota).
-            # La relativa fattura di conguaglio non deve aggiungere un secondo pacchetto.
-            if billing_reason == "subscription_update":
-                print("CREDIT UPDATE SKIPPED: subscription_update", flush=True)
+            reason = stripe_field(obj, "billing_reason")
+            # Le fatture di conguaglio e quelle manuali non aprono un nuovo periodo.
+            if reason not in ("subscription_create", "subscription_cycle"):
                 return {"received": True}
-        
-            if customer_id and subscription_id:
-                subscription = stripe.Subscription.retrieve(subscription_id)
-                price_id = subscription["items"]["data"][0]["price"]["id"]
-                plan_name, purchased_credits = get_plan_config_from_price_id(price_id)
 
-                if not plan_name:
-                    print(f"Fattura ignorata: prezzo Stripe non riconosciuto {price_id}", flush=True)
+            sid = get_invoice_subscription_id(obj)
+            if sid:
+                subscription = stripe.Subscription.retrieve(sid)
+                if stripe_field(subscription, "customer") != stripe_field(obj, "customer"):
                     return {"received": True}
 
-                subscription_metadata = stripe_field(subscription, "metadata", {}) or {}
-                user_id = stripe_field(subscription_metadata, "user_id") or invoice_user_id
-        
-                add_purchased_credits_to_remaining(
-                    customer_id=customer_id,
-                    subscription_id=subscription_id,
-                    plan_name=plan_name,
-                    purchased_credits=purchased_credits,
-                    subscription=subscription,
-                    user_id=user_id,
+                # Una vecchia fattura non deve sbloccare un rinnovo ancora da pagare.
+                start, _ = get_subscription_period(subscription)
+                lines = stripe_field(stripe_field(obj, "lines"), "data", []) or []
+                starts = {stripe_field(stripe_field(line, "period"), "start") for line in lines}
+                starts.discard(None)
+                if starts and start not in starts:
+                    return {"received": True}
+                if not starts:
+                    latest = stripe_field(subscription, "latest_invoice")
+                    latest_id = stripe_field(latest, "id") or latest
+                    if latest_id and latest_id != stripe_field(obj, "id"):
+                        return {"received": True}
+
+                sync_subscription_quota(
+                    subscription, user_id=get_invoice_user_id(obj),
+                    activation=reason == "subscription_create",
+                    renewal=reason == "subscription_cycle",
                 )
 
         elif event_type == "invoice.payment_failed":
@@ -1753,7 +1649,7 @@ async def stripe_webhook(request: Request):
             if subscription_id:
                 with engine.begin() as conn:
                     row = conn.execute(
-                        text("SELECT user_id, plan_name, usage_limit FROM subscriptions WHERE stripe_subscription_id = :sid"),
+                        text("SELECT user_id, plan_name FROM subscriptions WHERE stripe_subscription_id = :sid"),
                         {"sid": subscription_id}
                     ).mappings().first()
             
@@ -1761,17 +1657,14 @@ async def stripe_webhook(request: Request):
                         user_id = row["user_id"]
                         current_plan = (row["plan_name"] or "free").lower()
                         
-                        # ✅ LOGICA SICURA: non declassare se è un rinnovo fallito
-                        # Aggiorna solo lo stato a past_due/unpaid, mantieni il piano e i limiti
-                        new_plan = current_plan
-                        new_usage_limit = row["usage_limit"] or 20
-                        
                         # Recupera stato reale da Stripe se possibile
                         stripe_status = "past_due"
                         try:
                             sub = stripe.Subscription.retrieve(subscription_id)
                             s_status = stripe_field(sub, "status", "past_due")
-                            if s_status in ("unpaid", "incomplete_expired"):
+                            if s_status in ("active", "trialing", "canceled"):
+                                return {"received": True}
+                            if s_status in ("unpaid", "incomplete_expired", "incomplete"):
                                 stripe_status = s_status
                         except Exception:
                             pass
@@ -1780,15 +1673,13 @@ async def stripe_webhook(request: Request):
                             text("""
                                 UPDATE subscriptions
                                 SET subscription_status = :subscription_status,
-                                    plan_name = :plan_name,
-                                    usage_limit = :usage_limit,
                                     updated_at = NOW()
                                 WHERE user_id = :user_id
+                                  AND stripe_subscription_id = :sid
                             """),
                             {
                                 "subscription_status": stripe_status,
-                                "plan_name": new_plan,
-                                "usage_limit": new_usage_limit,
+                                "sid": subscription_id,
                                 "user_id": user_id,
                             }
                         )
@@ -1803,7 +1694,7 @@ async def stripe_webhook(request: Request):
                                 if email_row:
                                     send_payment_failed_email(
                                         to_email=email_row["email"],
-                                        plan_name=new_plan,
+                                        plan_name=current_plan,
                                         attempt_count=attempt_count,
                                     )
                         except Exception as e:
@@ -1882,10 +1773,6 @@ def change_subscription_plan(
                 text("""
                     SELECT
                         plan_name,
-                        subscription_status,
-                        usage_limit,
-                        usage_count,
-                        stripe_customer_id,
                         stripe_subscription_id,
                         cancel_at_period_end
                     FROM subscriptions
@@ -1940,54 +1827,17 @@ def change_subscription_plan(
             },
         )
 
-        period_start, period_end = get_subscription_period(updated_subscription)
-        target_credits = int(target_config["credits"])
-
-        with engine.begin() as conn:
-            locked_row = conn.execute(
-                text("""
-                    SELECT usage_limit, usage_count
-                    FROM subscriptions
-                    WHERE user_id = :user_id
-                    FOR UPDATE
-                """),
-                {"user_id": user["user_id"]},
-            ).mappings().first()
-
-            current_limit = (locked_row["usage_limit"] if locked_row else 0) or 0
-            current_count = (locked_row["usage_count"] if locked_row else 0) or 0
-            remaining_credits = max(current_limit - current_count, 0)
-            new_available_credits = max(remaining_credits, target_credits)
-
-            conn.execute(
-                text("""
-                    UPDATE subscriptions
-                    SET plan_name = :plan_name,
-                        subscription_status = :subscription_status,
-                        cancel_at_period_end = :cancel_at_period_end,
-                        usage_limit = :usage_limit,
-                        usage_count = 0,
-                        current_period_start = :current_period_start,
-                        current_period_end = :current_period_end,
-                        updated_at = NOW()
-                    WHERE user_id = :user_id
-                """),
-                {
-                    "plan_name": target_plan,
-                    "subscription_status": stripe_field(updated_subscription, "status", "active"),
-                    "cancel_at_period_end": is_subscription_canceling_at_period_end(updated_subscription),
-                    "usage_limit": new_available_credits,
-                    "current_period_start": ts_to_datetime(period_start),
-                    "current_period_end": ts_to_datetime(period_end),
-                    "user_id": user["user_id"],
-                },
-            )
+        updated_items = stripe_field(stripe_field(updated_subscription, "items"), "data", []) or []
+        if (not updated_items
+                or stripe_field(stripe_field(updated_items[0], "price"), "id") != target_price_id
+                or not sync_subscription_quota(updated_subscription, user_id=user["user_id"])):
+            raise HTTPException(status_code=409, detail="Cambio piano in attesa di conferma. Controlla il profilo.")
 
         return {
             "ok": True,
             "message": f"Passaggio a {target_config['label']} completato",
             "plan": target_plan,
-            "analyses_available": new_available_credits,
+            "analyses_available": int(target_config["credits"]),
             "stripe_subscription_id": stripe_subscription_id,
         }
 
@@ -2028,7 +1878,8 @@ async def chat(
         with engine.connect() as conn:
             usage_result = conn.execute(
                 text("""
-                    SELECT usage_count, usage_limit
+                    SELECT usage_count, usage_limit, plan_name, stripe_subscription_id,
+                           current_period_start, current_period_end
                     FROM subscriptions
                     WHERE user_id = :user_id
                 """),
@@ -2038,6 +1889,9 @@ async def chat(
     
         if not usage_row:
             raise HTTPException(status_code=403, detail="Nessun piano associato all'account")
+
+        if quota_expired(usage_row):
+            raise HTTPException(status_code=402, detail="Periodo scaduto. Verifica il rinnovo nel profilo.")
     
         usage_count = usage_row["usage_count"] or 0
         usage_limit = usage_row["usage_limit"] or 0
@@ -2203,9 +2057,15 @@ async def chat(
                             SET usage_count = usage_count + 1,
                                 updated_at = NOW()
                             WHERE user_id = :user_id
+                              AND plan_name = :plan
+                              AND stripe_subscription_id IS NOT DISTINCT FROM :sid
+                              AND current_period_start IS NOT DISTINCT FROM :period_start
                         """),
                         {
                             "user_id": user["user_id"],
+                            "plan": usage_row["plan_name"],
+                            "sid": usage_row["stripe_subscription_id"],
+                            "period_start": usage_row["current_period_start"],
                         },
                     )
     
